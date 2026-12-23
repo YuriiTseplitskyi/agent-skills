@@ -35,6 +35,17 @@ def pct(v):
     return f"{v:.1f} %" if v < 10 else f"{v:.0f} %"
 
 
+def tokens(n):
+    return f"{n / 1e6:.1f}M tokens" if n >= 1e6 else f"{n / 1e3:.0f}k tokens" if n >= 1e4 else f"{n} tokens"
+
+
+def cost(unit, five, week, tok, long=False):
+    """What a block used, in the unit the agent's files allow: % of the limits, tokens, or nothing."""
+    if unit == "limits":
+        return f"{pct(five)} of 5 h · {pct(week)} weekly" if long else f"{pct(five)} · {pct(week)}"
+    return tokens(tok) if unit == "tokens" else ""
+
+
 def e(s):
     return html.escape(str(s or ""), quote=True)
 
@@ -101,21 +112,28 @@ def main():
     for b in blocks:
         b["c5"] = sum(steps[s]["five_hour_pct"] for s in b["own"])
         b["cw"] = sum(steps[s]["weekly_pct"] for s in b["own"])
+        b["tk"] = sum(steps[s].get("tokens", 0) for s in b["own"])
         b["t0"] = steps[b["own"][0]]["start"]
         b["t1"] = steps[b["own"][-1]]["end"]
-    t5, tw = facts["five_hour_pct"], facts["weekly_pct"]
+    t5, tw, unit = facts["five_hour_pct"], facts["weekly_pct"], facts.get("unit", "limits")
     s5, sw = sum(b["c5"] for b in blocks), sum(b["cw"] for b in blocks)
     title = a.title or f"Session report: {facts['title']}"
-    hm = lambda iso: datetime.fromisoformat(iso).strftime("%m-%d %H:%M") if iso else "?"
+    hm = lambda iso: datetime.fromisoformat(iso).strftime("%m-%d %H:%M") if iso else ""
     agents = facts["agents"]
-    meta_line = f"{facts['sid']} · {hm(facts['first'])} → {hm(facts['last'])} · snapshot {hm(facts['generated'])}"
-    tiles = [(pct(t5), "of a 5-hour limit"), (pct(tw), "of a weekly limit"), (str(len(agents)), "subagents"),
-             (f"{len(blocks)}", "blocks"), (f"{facts['main_active_h']:.1f} h", "main chat active")]
+    span = f"{hm(facts['first'])} → {hm(facts['last'])} · " if facts["first"] else ""
+    meta_line = f"{facts['sid']} · {span}snapshot {hm(facts['generated'])}"
+    when = lambda b: hm(b["t0"]) or f"S{b['own'][0]}"
+    tiles = {"limits": [(pct(t5), "of a 5-hour limit"), (pct(tw), "of a weekly limit")],
+             "tokens": [(tokens(facts.get("tokens", 0)).split()[0], "tokens")]}.get(unit, [])
+    if facts["main_active_h"] is not None:
+        tiles += [(str(len(agents)), "subagents"), (f"{len(blocks)}", "blocks"), (f"{facts['main_active_h']:.1f} h", "main chat active")]
+    else:
+        tiles += [(f"{len(blocks)}", "blocks"), (f"{len(steps)}", "steps in the transcript")]
     stats_md = " · ".join(f"**{n}** {l}" for n, l in tiles)
 
     def blk_cost(f, b):
-        v = [steps[s].get("agents", {}).get(f["id"], [0, 0]) for s in b["own"]]
-        return sum(x[0] for x in v), sum(x[1] for x in v)
+        v = [steps[s].get("agents", {}).get(f["id"], [0, 0, 0]) for s in b["own"]]
+        return cost(unit, sum(x[0] for x in v), sum(x[1] for x in v), sum(x[2] for x in v if len(x) > 2), long=True)
 
     def label(b):
         return KINDS.get(b.get("kind"), (b.get("kind") or "Note").title())
@@ -124,15 +142,16 @@ def main():
     M = [f"# {facts['title']}", "", stats_md, "", meta_line, "",
          f"1. {hm(facts['first'])} **Task** (from {task.get('from', '?')}): {task.get('text', '')}"]
     for i, b in enumerate(blocks, 2):
-        M.append(f"{i}. {hm(b['t0'])} **{label(b)}** ({BY.get(b.get('by'), b.get('by', '?'))}): "
-                 f"{b.get('title', '')} · {pct(b['c5'])} of 5 h · {pct(b['cw'])} weekly")
+        spent = cost(unit, b["c5"], b["cw"], b["tk"], long=True)
+        M.append(f"{i}. {when(b)} **{label(b)}** ({BY.get(b.get('by'), b.get('by', '?'))}): "
+                 f"{b.get('title', '')}" + (f" · {spent}" if spent else ""))
         for it in b.get("details", []):
             if it.get("kind") == "subagents":
                 M.append(f"   - Subagents ({len(it.get('items', []))}):")
                 for ag in it.get("items", []):
                     f = agent_facts(ag.get("name"), agents)
-                    cost = f" · {pct(blk_cost(f, b)[0])} of 5 h in this block" if f else ""
-                    M.append(f"     - {ag.get('name')} ({ag.get('model') or (f or {}).get('model') or '?'}){cost}: told: {ag.get('told', '')}"
+                    spent = f" · {blk_cost(f, b)} in this block" if f and unit != "none" else ""
+                    M.append(f"     - {ag.get('name')} ({ag.get('model') or (f or {}).get('model') or '?'}){spent}: told: {ag.get('told', '')}"
                              + (f" Rules: {ag['rules']}" if ag.get("rules") else "") + f" Returned: {ag.get('returned', '')}")
             else:
                 M.append(f"   - {it.get('kind', 'note').title()}: {it.get('text', '')}")
@@ -149,9 +168,9 @@ def main():
                 f = agent_facts(ag.get("name"), agents)
                 head, ran = "", []
                 if f:
-                    x5, xw = blk_cost(f, b)
-                    head = f"{e(f.get('model') or ag.get('model'))} · {pct(x5)} of 5 h · {pct(xw)} weekly in this block"
-                    ran.append(f"{f['active_h']} h active in all; whole run {pct(f['five_hour_pct'])} of 5 h")
+                    head = f"{e(f.get('model') or ag.get('model'))} · {blk_cost(f, b)} in this block"
+                    ran.append(f"{f['active_h']} h active in all; whole run "
+                               f"{cost(unit, f['five_hour_pct'], f['weekly_pct'], f.get('tokens', 0), long=True)}")
                     pl = ", ".join(f"{e(p)} {n}" for p, n in sorted(f["places"].items(), key=lambda x: -x[1]))
                     if pl:
                         ran.append("commands: " + pl)
@@ -182,17 +201,17 @@ def main():
         steps_s = f"S{b['own'][0]}" + (f"-S{b['own'][-1]}" if len(b["own"]) > 1 else "")
         items.append(
             f"<li><details class='blk k-{k}'><summary>"
-            f"<span class=tm>{hm(b['t0'])}</span><span class=tag>{e(label(b))}</span>"
+            f"<span class=tm>{when(b)}</span><span class=tag>{e(label(b))}</span>"
             f"<span class=ttl>{e(b.get('title'))}<span class=by> · {e(BY.get(b.get('by'), b.get('by')))}</span></span>"
-            f"<span class=cost>{pct(b['c5'])} · {pct(b['cw'])}</span>"
+            f"<span class=cost>{cost(unit, b['c5'], b['cw'], b['tk'])}</span>"
             f"</summary><div class=body>{det or '<div class=it>No further detail.</div>'}"
-            f"<div class=stp>{steps_s} · {hm(b['t0'])} → {hm(b['t1'])}</div></div></details></li>")
+            f"<div class=stp>{steps_s}{' · ' + hm(b['t0']) + ' → ' + hm(b['t1']) if b['t0'] else ''}</div></div></details></li>")
     css_k = "\n".join(f".k-{k}{{--f:{f};--edge:{ed};--lab:{lb}}}" for k, (f, ed, lb) in COLORS.items())
     legend = "".join(f"<span class='lg k-{k}'><i></i>{e(KINDS.get(k, 'Other'))}</span>" for k in used)
     li = lambda xs: "".join(f"<li>{e(x)}</li>" for x in xs) or "<li>none</li>"
     page = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{e(title)}</title>
-<meta name="claude:search" content="Report of one Claude Code chat session as a chronological tree: the task on top, then each decision, analysis, question, blocker or result in order as a colour-coded collapsible block holding its subagents and their instructions, tests, experiments and where they ran, and the share of the usage limits each block used.">
+<meta name="claude:search" content="Report of one agent chat session as a chronological tree: the task on top, then each decision, analysis, question, blocker or result in order as a colour-coded collapsible block holding its subagents and their instructions, tests, experiments and where they ran, and the share of the usage limits each block used.">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
 /* VOICE work: a short story of one chat, details on demand
@@ -258,8 +277,9 @@ ul.end li{{margin:4px 0}}
 </main><script>{{const all=()=>document.querySelectorAll('details');document.getElementById('ex').onclick=()=>all().forEach(x=>x.open=true);document.getElementById('co').onclick=()=>all().forEach(x=>x.open=false);}}</script></body></html>"""
     (d / "report.html").write_text(page, encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
-    print(f"blocks {len(blocks)} (dropped empty {len(dropped)}); blocks sum {s5:.2f} % / {sw:.3f} % vs chat {t5:.2f} % / {tw:.3f} % "
-          f"(diff {abs(s5 - t5) / max(t5, 1e-9) * 100:.2f} %); wrote report.html, report.md")
+    check = {"limits": f"blocks sum {s5:.2f} % / {sw:.3f} % vs chat {t5:.2f} % / {tw:.3f} % (diff {abs(s5 - t5) / max(t5, 1e-9) * 100:.2f} %)",
+             "tokens": f"blocks sum {sum(b['tk'] for b in blocks)} vs chat {facts.get('tokens', 0)} tokens"}.get(unit, "no cost in a transcript")
+    print(f"blocks {len(blocks)} (dropped empty {len(dropped)}); {check}; wrote report.html, report.md")
 
 
 if __name__ == "__main__":

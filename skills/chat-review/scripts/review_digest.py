@@ -1,14 +1,16 @@
-"""Digest of one Claude Code chat for the chat-review skill. Read-only.
+"""Digest of one agent chat for the chat-review skill. Read-only.
 
-  python -I review_digest.py <ref> --out <dir> [--max-chars 180000] [--days 35] [--device-re REGEX]
+  python review_digest.py <ref> --out <dir> [--agent auto|claude|codex|gemini] [--days 35] [--device-re REGEX]
+  python review_digest.py --transcript <file.md|txt|json> --out <dir> [--title "…"] [--user-mark REGEX]
 
-<ref>: a local_… chat id, a transcript uuid, a task ID (ABC-12) or words of the chat title (as chat-usage).
+<ref>: a chat id, a task ID (ABC-12) or words of the chat title, for agents that keep readable chat files (as chat-usage).
+--transcript: a chat exported or written down as text, for any other agent. Such a report has no times and no cost.
 Writes to <dir>:
-  steps.json    chat facts, the steps (S1..Sn: time range, cost in % of the 5-hour and weekly limits),
+  steps.json    chat facts, the steps (S1..Sn: time range, cost in % of the limits or in tokens),
                 subagents (spawn step, model, cost), totals
   digest.md     the chronological digest the model pass reads (or digest_part1.md, … when it is longer
                 than --max-chars; each part holds whole steps and the subagents spawned in them)
-Costs reuse chat-usage (same requests, same per-window calibration). Each request counts toward one step:
+Costs come from chat-usage (sources.py). Each request counts toward one step:
 main-chat requests by time, subagent requests toward the step that last spawned or resumed that subagent,
 so the steps add up to the chat total exactly.
 """
@@ -25,8 +27,9 @@ from pathlib import Path
 
 # chat-usage is installed next to this skill
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "chat-usage" / "scripts"))
-from usage_core import LOCAL, Data  # noqa: E402
-from chat_usage import Pct  # noqa: E402
+from sources import FINDERS, NAMES, load, text_of  # noqa: E402
+
+LOCAL = None  # astimezone(None): this computer's time zone
 
 SKIP = ("<system-reminder", "[Earlier usage-limit", "Base directory for this skill", "<local-command",
         "<command-name>", "Caveat:", "<tools-used-before")
@@ -54,17 +57,6 @@ def blocks(o):
     if isinstance(c, str):
         return [{"type": "text", "text": c}]
     return [b for b in (c or []) if isinstance(b, dict)]
-
-
-def read(path):
-    out = []
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError:
-                pass
-    return out
 
 
 def place_of(cmd, device_re):
@@ -202,9 +194,97 @@ def scan(recs, part, ev, device_re, main):
                     ev.append((t, n.split("__")[-1], clip(inp.get("markdown") or inp.get("content") or "", 160)))
 
 
+USER_MARK = r"^[\W_]{0,12}(?:user|you|human|me)(?![a-z0-9])\s*(?:$|[:*_\]]|\([^)]*\)\W*$|[-|\u2013\u2014]\s*\d)"
+
+
+def transcript_text(path: Path) -> str:
+    """The text of an exported chat. A JSON export (a list of turns, or an object holding one) becomes marked text."""
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    if path.suffix.lower() != ".json":
+        return raw
+    d = json.loads(raw)
+    if isinstance(d, dict):
+        d = next((d[k] for k in ("messages", "history", "contents", "turns") if isinstance(d.get(k), list)), None)
+    if not isinstance(d, list):
+        sys.exit(f"{path.name}: no list of messages in this JSON; export the chat as Markdown or text instead")
+    out = []
+    for m in d:
+        who = str(m.get("role") or m.get("type") or "?").lower()
+        txt = text_of(m.get("parts") or m.get("content") or m.get("text"))
+        if txt.strip():
+            out.append(f"## {'User' if who in ('user', 'human') else who.title()}\n\n{txt}\n")
+    return "\n".join(out)
+
+
+def split_transcript(text: str, mark: str, size: int = 6000) -> list[str]:
+    """Steps of a text transcript: one per user turn, or pieces of about `size` characters when no turn is marked."""
+    lines = text.splitlines()
+    starts, fenced = [], False
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        elif not fenced and re.search(mark, line, re.I):
+            starts.append(i)
+    if len(starts) >= 2:
+        edges = [0, *starts[1:], len(lines)]
+        return ["\n".join(lines[a:b]).strip() for a, b in zip(edges, edges[1:])]
+    out = [[]]
+    for para in re.split(r"\n\s*\n", text):
+        if out[-1] and sum(map(len, out[-1])) + len(para) > size:
+            out.append([])
+        out[-1].append(para)
+    return [t for t in ("\n\n".join(p).strip() for p in out) if t]
+
+
+def write_digest(out: Path, head: str, texts: list[str], max_chars: int) -> list[str]:
+    """digest.md, or digest_part1.md, … when it is longer than max_chars; each part holds whole steps."""
+    for old in out.glob("digest*.md"):
+        old.unlink()
+    parts, size = [[]], len(head)
+    for i, tx in enumerate(texts):
+        if parts[-1] and size + len(tx) > max_chars:
+            parts.append([])
+            size = len(head)
+        parts[-1].append(i)
+        size += len(tx)
+    if len(parts) == 1:
+        (out / "digest.md").write_text(head + "".join(texts), encoding="utf-8")
+        return ["digest.md"]
+    names = []
+    for k, idx in enumerate(parts, 1):
+        note = f"Part {k} of {len(parts)}: steps S{idx[0] + 1}-S{idx[-1] + 1} of S1-S{len(texts)}.\n\n"
+        names.append(f"digest_part{k}.md")
+        (out / names[-1]).write_text(head + note + "".join(texts[i] for i in idx), encoding="utf-8")
+    return names
+
+
+def from_transcript(a, out: Path):
+    path = Path(a.transcript)
+    steps = split_transcript(transcript_text(path), a.user_mark)
+    if not steps:
+        sys.exit(f"{path.name}: empty transcript")
+    title = a.title or path.stem
+    head = (f"# Chat: {title} (transcript {path.name})\n"
+            "An exported or written transcript, cut into steps at the user's turns. No times, no cost; subagents and commands only as the text names them.\n\n")
+    texts = [f"## S{i}\n{s}\n\n" for i, s in enumerate(steps, 1)]
+    names = write_digest(out, head, texts, a.max_chars)
+    facts = {"agent": "text", "unit": "none", "sid": path.name, "title": title, "first": None, "last": None, "main_active_h": None,
+             "steps": [{"id": i, "start": None, "end": None, "five_hour_pct": 0, "weekly_pct": 0, "tokens": 0, "agents": {}}
+                       for i in range(1, len(steps) + 1)],
+             "agents": [], "five_hour_pct": 0, "weekly_pct": 0, "tokens": 0, "digest_files": names,
+             "digest_chars": len(head) + sum(map(len, texts)), "generated": datetime.now(timezone.utc).astimezone(LOCAL).isoformat()}
+    (out / "steps.json").write_text(json.dumps(facts, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"{title}: {len(steps)} steps, digest {facts['digest_chars']} chars in {len(names)} file(s): {', '.join(names)}; no times or cost in a transcript")
+
+
 def main():
+    sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
-    ap.add_argument("ref")
+    ap.add_argument("ref", nargs="?")
+    ap.add_argument("--agent", choices=["auto", *FINDERS], default="auto", help="whose chats to search (default: every agent found here)")
+    ap.add_argument("--transcript", help="a chat exported or written down as .md, .txt or .json")
+    ap.add_argument("--title", help="title of the chat in --transcript")
+    ap.add_argument("--user-mark", default=USER_MARK, help="regex of the line that starts a user's turn in --transcript")
     ap.add_argument("--out", required=True)
     ap.add_argument("--max-chars", type=int, default=180000)
     ap.add_argument("--days", type=int, default=35)
@@ -213,28 +293,20 @@ def main():
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    if bool(a.ref) == bool(a.transcript):
+        ap.error("give either a chat (<ref>) or --transcript <file>")
+    if a.transcript:
+        return from_transcript(a, out)
     now = datetime.now(timezone.utc)
-    d = Data(since=now - timedelta(days=a.days))
-    found = d.resolve(a.ref)
-    if len(found) != 1:
-        sys.exit(f"'{a.ref}' matched {len(found)} chats: " + "; ".join(f"{c.sid} {c.title}" for c in found[:10]))
-    chat = found[0]
-    if not chat.tids:
-        sys.exit(f"{chat.sid}: no transcript on this PC")
-    pc = Pct(d)
+    chat = load(a.ref, a.days, a.agent)
 
     # ---- read every transcript file of the chat (oldest first) and its subagents
     ev, mainp, subs = [], Part("main"), {}
-    files = sorted((d.trans[t].path for t in chat.tids), key=lambda p: p.stat().st_mtime)
-    for f in files:
-        scan(read(f), mainp, ev, a.device_re, True)
-        for sp in sorted((f.with_suffix("") / "subagents").glob("agent-*.jsonl")):
-            aid = sp.stem.removeprefix("agent-")
-            mp = sp.with_suffix(".meta.json")
-            meta = json.loads(mp.read_text(encoding="utf-8")) if mp.is_file() else {}
-            part = Part(meta.get("description") or aid, meta)
-            scan(read(sp), part, [], a.device_re, False)
-            subs[aid] = part
+    for recs in chat.main:
+        scan(recs, mainp, ev, a.device_re, True)
+    for aid, (meta, recs) in chat.subs.items():
+        subs[aid] = Part(meta.get("description") or aid, meta)
+        scan(recs, subs[aid], [], a.device_re, False)
     ev.sort(key=lambda e: e[0] or datetime.min.replace(tzinfo=timezone.utc))
 
     # ---- steps: cut at every outside input, at a subagent wake after >= 20 min, and after > 60 min idle
@@ -250,6 +322,9 @@ def main():
                 cuts.append(t)
                 last_cut = t
         prev_t = t
+    if not cuts:
+        sys.exit(f"{chat.sid}: no messages found in this chat")
+
     def step_at(t):
         return max(0, bisect.bisect_right(cuts, t) - 1)
 
@@ -265,11 +340,11 @@ def main():
 
     # ---- costs per step
     n = len(cuts)
-    c5, cw = [0.0] * n, [0.0] * n
-    agent_cost = defaultdict(lambda: [0.0, 0.0])
-    step_agent = [defaultdict(lambda: [0.0, 0.0]) for _ in range(n)]
-    for r in d.reqs_of(chat):
-        x5, xw = pc.of(r)
+    c5, cw, tk = [0.0] * n, [0.0] * n, [0] * n
+    agent_cost = defaultdict(lambda: [0.0, 0.0, 0])
+    step_agent = [defaultdict(lambda: [0.0, 0.0, 0]) for _ in range(n)]
+    for r in chat.costs:
+        x5, xw = r.five or 0.0, r.week or 0.0
         if r.agent and owner.get(r.agent):
             hist = [s for (t0, s) in owner[r.agent] if t0 <= r.ts] or [owner[r.agent][0][1]]
             s = hist[-1]
@@ -277,16 +352,19 @@ def main():
             s = step_at(r.ts)
         c5[s] += x5
         cw[s] += xw
+        tk[s] += r.tokens
         if r.agent:
             step_agent[s][r.agent][0] += x5 * 100
             step_agent[s][r.agent][1] += xw * 100
+            step_agent[s][r.agent][2] += r.tokens
             agent_cost[r.agent][0] += x5
             agent_cost[r.agent][1] += xw
+            agent_cost[r.agent][2] += r.tokens
     steps = []
     for i, st in enumerate(cuts):
         en = cuts[i + 1] if i + 1 < n else (mainp.last or st)
         steps.append({"id": i + 1, "start": st.astimezone(LOCAL).isoformat(), "end": en.astimezone(LOCAL).isoformat(),
-                      "five_hour_pct": c5[i] * 100, "weekly_pct": cw[i] * 100, "agents": dict(step_agent[i])})
+                      "five_hour_pct": c5[i] * 100, "weekly_pct": cw[i] * 100, "tokens": tk[i], "agents": dict(step_agent[i])})
     agents = []
     for aid, part in subs.items():
         hist = owner.get(aid) or []
@@ -297,15 +375,16 @@ def main():
                        "active_h": round(part.active.total_seconds() / 3600, 2),
                        "places": dict(part.places), "tests": part.tests, "experiments": part.exps,
                        "errors": part.errors, "tool_calls": sum(part.tools.values()), "limit_stops": len(part.stops),
-                       "five_hour_pct": agent_cost[aid][0] * 100, "weekly_pct": agent_cost[aid][1] * 100})
+                       "five_hour_pct": agent_cost[aid][0] * 100, "weekly_pct": agent_cost[aid][1] * 100,
+                       "tokens": agent_cost[aid][2]})
     agents.sort(key=lambda x: x["first"] or "")
-    facts = {"sid": chat.sid, "title": chat.title, "transcripts": [p.name for p in files],
+    facts = {"agent": chat.agent, "unit": chat.unit, "sid": chat.sid, "title": chat.title, "transcripts": [p.name for p in chat.files],
              "first": mainp.first.astimezone(LOCAL).isoformat() if mainp.first else None,
              "last": mainp.last.astimezone(LOCAL).isoformat() if mainp.last else None,
              "main_active_h": round(mainp.active.total_seconds() / 3600, 2),
              "main_places": dict(mainp.places), "main_tests": mainp.tests, "main_experiments": mainp.exps,
              "main_errors": mainp.errors, "main_tool_calls": sum(mainp.tools.values()),
-             "five_hour_pct": sum(c5) * 100, "weekly_pct": sum(cw) * 100,
+             "five_hour_pct": sum(c5) * 100, "weekly_pct": sum(cw) * 100, "tokens": sum(tk),
              "steps": steps, "agents": agents, "generated": now.astimezone(LOCAL).isoformat()}
 
     # ---- digest text, one section per step, then the subagents spawned in it
@@ -338,7 +417,7 @@ def main():
                      f"final message: {clip(part.final, 900)}")
         return "\n".join(L) + "\n"
 
-    head = (f"# Chat: {chat.title} ({chat.sid})\n"
+    head = (f"# Chat: {chat.title} ({NAMES[chat.agent]} {chat.sid})\n"
             f"Span {hm(mainp.first)} → {hm(mainp.last)}; main chat active {facts['main_active_h']} h; "
             f"{len(agents)} subagents; main commands by place {dict(mainp.places)}; tests {mainp.tests}; experiments {mainp.exps}.\n"
             "Kinds: TASK-BRIEF = task from the session that started this chat; USER = the person; MESSAGE from X = another chat "
@@ -346,33 +425,13 @@ def main():
             "SEND = message the chat sent (to a subagent = resume or new instructions); TEST / EXPERIMENT / RUN [place] = commands; "
             "WAKE = a background job or subagent finished; ASKS-USER / END-OF-TURN = question or recap shown to the person.\n\n")
     texts = [step_text(i) for i in range(n)]
-    for old in out.glob("digest*.md"):
-        old.unlink()
-    total = len(head) + sum(map(len, texts))
-    parts = [[]]
-    size = len(head)
-    for i, tx in enumerate(texts):
-        if parts[-1] and size + len(tx) > a.max_chars:
-            parts.append([])
-            size = len(head)
-        parts[-1].append(i)
-        size += len(tx)
-    if len(parts) == 1:
-        (out / "digest.md").write_text(head + "".join(texts), encoding="utf-8")
-        names = ["digest.md"]
-    else:
-        names = []
-        for k, idx in enumerate(parts, 1):
-            nm = f"digest_part{k}.md"
-            note = f"Part {k} of {len(parts)}: steps S{idx[0] + 1}-S{idx[-1] + 1} of S1-S{n}.\n\n"
-            (out / nm).write_text(head + note + "".join(texts[i] for i in idx), encoding="utf-8")
-            names.append(nm)
-    facts["digest_files"] = names
-    facts["digest_chars"] = total
+    names = write_digest(out, head, texts, a.max_chars)
+    facts["digest_files"], facts["digest_chars"] = names, len(head) + sum(map(len, texts))
     (out / "steps.json").write_text(json.dumps(facts, ensure_ascii=False, indent=1), encoding="utf-8")
-    sys.stdout.reconfigure(encoding="utf-8")
-    print(f"{chat.title} ({chat.sid}): {n} steps, {len(agents)} subagents, digest {total} chars in {len(names)} file(s): "
-          f"{', '.join(names)}; total {facts['five_hour_pct']:.1f} % of a 5-hour limit, {facts['weekly_pct']:.2f} % of a weekly limit")
+    cost = (f"{facts['five_hour_pct']:.1f} % of a 5-hour limit, {facts['weekly_pct']:.2f} % of a weekly limit" if chat.unit == "limits"
+            else f"{facts['tokens']} tokens")
+    print(f"{chat.title} ({NAMES[chat.agent]} {chat.sid}): {n} steps, {len(agents)} subagents, digest {facts['digest_chars']} chars "
+          f"in {len(names)} file(s): {', '.join(names)}; total {cost}")
 
 
 if __name__ == "__main__":

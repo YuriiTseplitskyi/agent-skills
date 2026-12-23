@@ -1,4 +1,4 @@
-"""Core of the chat-usage skill: read Claude Code transcripts and the desktop app's own records,
+"""The Claude Code part of the chat-usage skill: read its transcripts and the desktop app's own records,
 rebuild the 5-hour and weekly limit windows, and calibrate them from the app's usage-card history.
 
 Read-only. Never prints tokens or other secrets: from the app's session files only id, title,
@@ -80,6 +80,7 @@ class Req:
     usd: float
     tid: str  # transcript uuid of the main chat file
     agent: str  # "" = the chat itself, else subagent id
+    tokens: int = 0
 
 
 @dataclass
@@ -113,6 +114,10 @@ def _price(model: str, it: dict) -> float:
         w5 = it.get("cache_creation_input_tokens") or 0
     return ((it.get("input_tokens") or 0) * p[0] + (it.get("output_tokens") or 0) * p[1]
             + (it.get("cache_read_input_tokens") or 0) * p[2] + w5 * p[3] + w1 * p[4]) / 1e6
+
+
+def _tokens(it: dict) -> int:
+    return sum(it.get(x) or 0 for x in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
 
 
 def _jsonl(path: Path):
@@ -187,7 +192,8 @@ class Data:
                     continue
                 u = m["usage"]
                 its = u.get("iterations") or [u]
-                self.reqs[mid] = Req(_ts(o["timestamp"]), model, sum(_price(model, it) for it in its), t.tid, agent)
+                self.reqs[mid] = Req(_ts(o["timestamp"]), model, sum(_price(model, it) for it in its), t.tid, agent,
+                                     sum(map(_tokens, its)))
                 rs = o.get("requestSessionId")
                 if not agent and rs and rs != t.tid:
                     t.prev.add(rs)

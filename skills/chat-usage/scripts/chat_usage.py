@@ -1,9 +1,9 @@
-"""How much of the 5-hour and weekly usage limits one or more Claude Code chats used. Read-only.
+"""How much of the usage limits one or more chats used: Claude Code and Codex; tokens for Gemini CLI. Read-only.
 
-  python chat_usage.py <ref> [<ref> ...] [--children] [--days 35] [--json]
+  python chat_usage.py <ref> [<ref> ...] [--agent auto|claude|codex|gemini] [--children] [--days 35] [--json]
 
-<ref>: a local_… chat id, a transcript uuid, a task ID (ABC-12) or words of the chat title.
---children: also count the chats this chat started (start_session), each shown on its own line.
+<ref>: a chat id (local_… or uuid), a task ID (ABC-12) or words of the chat title.
+--children (Claude Code): also count the chats this chat started (start_session), each on its own line.
 Output: markdown with percentages of the limits (no dollars), per 5-hour window, per week, per part
 (main chat, each subagent), per day and per model, plus the calibration used.
 """
@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+from sources import FINDERS, NAMES, installed  # noqa: E402
 from usage_core import LOCAL, Data, model_key  # noqa: E402
 
 
@@ -130,20 +131,71 @@ def report(d: Data, pc: Pct, chats, now) -> tuple[str, dict]:
     return "\n".join(lines), js
 
 
+def num(n) -> str:
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e4 else str(n)
+
+
+def report_other(L) -> tuple[str, dict]:
+    """Codex and Gemini CLI: % of the limits where the agent wrote them, tokens always."""
+    lim = L.unit == "limits"
+    t5, tw = sum(c.five or 0 for c in L.costs), sum(c.week or 0 for c in L.costs)
+    tok = sum(c.tokens for c in L.costs)
+    js = {"agent": L.agent, "sid": L.sid, "title": L.title, "tokens": tok, "requests": len(L.costs),
+          "five_hour_pct": t5 * 100 if lim else None, "weekly_pct": tw * 100 if lim else None, "parts": {}}
+    out = [f"## {L.title} ({NAMES[L.agent]} {L.sid})", ""]
+    if not L.costs:
+        return "\n".join(out + ["No requests with token counts found on this computer.", ""]), js
+    mod = defaultdict(int)
+    for c in L.costs:
+        mod[c.model] += c.tokens
+    out += [f"Active {k(L.costs[0].ts):%m-%d %H:%M} .. {k(L.costs[-1].ts):%m-%d %H:%M} · {len(L.costs)} requests · {len(L.subs)} subagents · tokens: "
+            + ", ".join(f"{m} {v / max(tok, 1):.0%}" for m, v in sorted(mod.items(), key=lambda x: -x[1])), ""]
+    total = f"{num(tok)} tokens (cached input included)"
+    out += [f"**Total: {p(t5)} of a 5-hour limit · {p(tw)} of a weekly limit** · {total}" if lim else f"**Total: {total}**", ""]
+    for attr, val, name in (("win5", "five", "5-hour window"), ("winw", "week", "week")):
+        rows = defaultdict(float)
+        for c in L.costs:
+            if getattr(c, attr):
+                rows[getattr(c, attr)] += getattr(c, val)
+        if rows:
+            out += [f"| {name} from | this chat |", "|---|---:|"] + [f"| {k(s):%m-%d %H:%M} | {p(v)} |" for s, v in sorted(rows.items())] + [""]
+    parts = defaultdict(lambda: [0.0, 0.0, 0])
+    for c in L.costs:
+        a = parts["subagent: " + L.subs[c.agent][0]["description"] if c.agent else "main chat"]
+        a[0] += c.five or 0
+        a[1] += c.week or 0
+        a[2] += c.tokens
+    out += ["| part | 5-hour limit | weekly limit | tokens |", "|---|---:|---:|---:|"] if lim else ["| part | tokens |", "|---|---:|"]
+    for n, (a5, aw, t) in sorted(parts.items(), key=lambda kv: -kv[1][2]):
+        out.append(f"| {n} | {p(a5)} | {p(aw)} | {num(t)} |" if lim else f"| {n} | {num(t)} |")
+        js["parts"][n] = {"five_hour_pct": a5 * 100 if lim else None, "weekly_pct": aw * 100 if lim else None, "tokens": t}
+    return "\n".join(out + [""] + L.notes + ["Times: this computer's time zone."]), js
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("refs", nargs="+")
+    ap.add_argument("--agent", choices=["auto", *FINDERS], default="auto", help="whose chats to search (default: every agent found here)")
     ap.add_argument("--children", action="store_true")
     ap.add_argument("--days", type=int, default=35, help="how far back to read transcripts")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
     now = datetime.now(timezone.utc)
-    d = Data(since=now - timedelta(days=a.days))
+    here = installed() if a.agent == "auto" else [a.agent]
+    if not here:
+        sys.exit("No Claude Code, Codex or Gemini CLI chats found on this computer. Use your agent's own usage command.")
+    others, found_other = {}, set()
+    for ag in here:
+        for ref in a.refs if ag != "claude" else []:
+            for L in FINDERS[ag](ref, a.days)[:8]:
+                found_other.add(ref)
+                others.setdefault((L.agent, L.sid), L)
+    d = Data(since=now - timedelta(days=a.days if "claude" in here else 0))
     pc = Pct(d)
     chats, missing, many = [], [], []
     for ref in a.refs:
-        found = d.resolve(ref)
-        if not found:
+        found = d.resolve(ref) if "claude" in here else []
+        if not found and ref not in found_other:
             missing.append(ref)
         if len(found) > 8:
             many.append((ref, len(found)))
@@ -169,11 +221,15 @@ def main():
                  "| chat | started | 5-hour limit | weekly limit |\n|---|---|---:|---:|\n" +
                  "\n".join(f"| {(c.title or c.sid).replace('|', '/')} | {k(t0):%m-%d} | {p(a5)} | {p(aw)} |" for aw, a5, c, t0 in rows))
         js["children"] = [{"sid": c.sid, "title": c.title, "five_hour_pct": a5 * 100, "weekly_pct": aw * 100} for aw, a5, c, _ in rows]
+    for L in others.values():
+        t, j = report_other(L)
+        text += ("\n\n" if text else "") + t
+        js["chats"].append(j)
     if missing:
-        text = f"Not found: {', '.join(missing)}\n\n" + text
+        text = f"Not found: {', '.join(missing)} (searched: {', '.join(NAMES[x] for x in here)})\n\n" + text
     if many:
         text = "".join(f"'{r}' matched {n} chats; showing 8. Use a task ID or local_ id.\n" for r, n in many) + "\n" + text
-    if len(uniq) > 1:
+    if len(uniq) > 1 and not others:
         tot5 = sum(c["five_hour_pct"] for c in js["chats"])
         totw = sum(c["weekly_pct"] for c in js["chats"])
         text = f"**All {len(js['chats'])} chats together: {tot5:.0f} % of a 5-hour limit · {totw:.1f} % of a weekly limit**\n\n" + text

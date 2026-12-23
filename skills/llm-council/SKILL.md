@@ -69,10 +69,17 @@ Seat 5 (Standard and Full only) gets a separate plain-language version (section 
 ## 3. Council: seats in parallel
 
 Start all seats of the chosen size (Small: 1, 3, 4; Standard and Full: 1-5) in **one message**
-as fresh subagents (in Claude Code: the Agent tool, `general-purpose`; never a fork, which inherits
-this chat's leanings), each with its prompt from `references/seats.md` and the brief. Wait for all of
-them. Keep each agent's id for the cross-check. An agent without subagents runs each seat in a new,
-empty session.
+as fresh subagents (never a fork, which inherits this chat's leanings), each with its prompt from
+`references/seats.md` and the brief. Wait for all of them. Keep each one's id for the cross-check.
+
+How to start a seat, best first:
+
+1. The agent's own general subagents: the Agent tool with `general-purpose` in Claude Code and
+   Grok Build, `self` in Antigravity, subagent threads in Codex, `generalist` in Gemini CLI. Ask for them in words
+   when there is no tool name you know.
+2. The agent's headless command, one run per seat: `claude -p`, `codex exec`, `gemini -p`, `agy -p`, `grok -p`.
+3. Neither: write the seats yourself one after another, each from its own prompt only, and tell the
+   user that the seats were not independent.
 
 | # | Seat | Reads | Must produce |
 |---|---|---|---|
@@ -87,7 +94,8 @@ mixing in weaker answers lowers quality. Every seat is read-only (no edits, jobs
 tracker writes) and answers in at most 450 words (parameter: room for a table and evidence, not
 essays).
 
-**Full mode — cross-check.** Continue each seat (same agent, its context kept; in Claude Code: SendMessage):
+**Full mode — cross-check.** Continue each seat (same subagent, its context kept; when it cannot be continued, start it again with its
+own answer in the prompt):
 give it the other four answers, shuffled and relabelled A-D, without seat names. It names the
 weakest factual claim and the biggest omission among them, rechecks one claim if it can, and
 keeps or changes its pick; a change must name the new evidence, never "the others agree".

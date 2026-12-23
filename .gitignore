@@ -1,0 +1,5 @@
+.agent-manager/
+.claude/
+.agents/
+chat-reviews/
+__pycache__/

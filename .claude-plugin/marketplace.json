@@ -1,0 +1,11 @@
+{
+  "name": "general-agent-skills",
+  "owner": { "name": "general-agent-skills" },
+  "plugins": [
+    {
+      "name": "general-agent-skills",
+      "source": "./",
+      "description": "General skills: chat review, chat usage, LLM council, experiment storage."
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "general-agent-skills",
+  "version": "0.1.0",
+  "description": "General skills: review of one chat, its share of the usage limits, a council for decisions, ML experiment storage.",
+  "license": "MIT"
+}

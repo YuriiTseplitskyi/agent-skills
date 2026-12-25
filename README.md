@@ -45,6 +45,14 @@ It follows [SETUP.md](SETUP.md). Then ask in your own words:
 - [agent-chat-manager](https://github.com/YuriiTseplitskyi/agent-chat-manager): one chat that runs all the others.
 - [agent-scheduled-tasks](https://github.com/YuriiTseplitskyi/agent-scheduled-tasks): recipes for tasks on a schedule.
 
+## Test
+
+Python 3.10+, no packages to install:
+
+```
+python -m unittest discover tests
+```
+
 ## Licence
 
 [MIT](LICENSE)
